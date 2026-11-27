@@ -1205,7 +1205,7 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
         Util.arrayCopyNonAtomic(clientDataHashBuffer, clientDataHashScratchOffset,
                 bufferMem, outputLen, CLIENT_DATA_HASH_LEN);
 
-        boolean selfAttestation = attestationKey == null;
+        boolean selfAttestation = !attestationInstalled(); // Added by MP: not while an install is incomplete
         byte[] attestationPreamble;
         if (selfAttestation) {
             attester.init(ecKeyPair.getPrivate(), Signature.MODE_SIGN);
@@ -3067,13 +3067,29 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
      */
     private void setupChainedResponse(short offset, short remaining) {
         transientStorage.setOutgoingContinuation(offset, remaining);
-        if (remaining >= 256) {
-            // at least ANOTHER full chunk remains
-            throwException(ISO7816.SW_BYTES_REMAINING_00, false);
-        } else {
-            // exactly one more chunk remains
-            throwException((short) (ISO7816.SW_BYTES_REMAINING_00 + remaining), false);
+        throwException(bytesRemainingSW(remaining), false);
+    }
+
+    /**
+     * Added by MP: the 61xx status announcing the next GET RESPONSE. With fewer than 256 bytes left but more
+     * than one output block (APDU.getOutBlockSize() - 2, 252 on T=1 with IFSD 254), announce one block:
+     * the MCU bridge sends GET RESPONSE with Le = xx and its T=1 path fails when the card then answers
+     * fewer than Le bytes (61 FF -> 252 bytes), which cut makeCredential responses carrying the x5c
+     * (about 760 bytes) at 504 bytes. 61 00 (Le 00, "up to 256") is unaffected.
+     *
+     * @param remaining Bytes still to send
+     * @return The status word to throw
+     */
+    private static short bytesRemainingSW(short remaining) {
+        short next = remaining;
+        final short block = (short) (APDU.getOutBlockSize() - 2);
+        if (next < 256 && next > block) {
+            next = block;
         }
+        if (next >= 256) {
+            return ISO7816.SW_BYTES_REMAINING_00;
+        }
+        return (short) (ISO7816.SW_BYTES_REMAINING_00 + next);
     }
 
     /**
@@ -3566,8 +3582,8 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
                     && bufferMem[0] == FIDOConstants.CMD_INSTALL_CERTS) {
                 // Stream cert install, which can be very large, directly
                 boolean done = false;
-                if (attestationData == null) {
-                    // Initial attestation data.
+                if (!attestationInstalled()) {
+                    // Initial attestation data (Added by MP: or a restart of an install cut short).
                     // NOTE (MP): the offset here is 6, NOT 1 - do not "simplify" it. The APDU data is
                     //   [0x46 command byte] + [5-byte CBOR map header "A1 01 59 <len16>"] + raw params
                     // so the raw params (aaguid || private key || cert chain) start at bufferMem[6].
@@ -4387,10 +4403,8 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
         outgoingRemaining -= writeSize;
         transientStorage.setOutgoingContinuation(outgoingOffset, outgoingRemaining);
         if (chaining) {
-            if (outgoingRemaining >= 256) {
-                throwException(ISO7816.SW_BYTES_REMAINING_00);
-            } else if (outgoingRemaining > 0) {
-                throwException((short) (ISO7816.SW_BYTES_REMAINING_00 + outgoingRemaining));
+            if (outgoingRemaining > 0) {
+                throwException(bytesRemainingSW(outgoingRemaining));
             }
             transientStorage.clearOutgoingContinuation();
         }
@@ -7274,42 +7288,47 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
             throwException(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
         }
 
-        if (!attestationSwitchingEnabled) {
-            sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_NOT_ALLOWED);
+        if (!attestationSwitchingEnabled || attestationInstalled()) {
+            // Installs disabled at applet install time, or a complete certificate chain is already in
+            if (apdu != null) {
+                sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_NOT_ALLOWED);
+            }
+            throwException(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
         }
 
-        short minLength = (short)(aaguid.length + 4);
-        if (attestationKey == null) {
-            minLength += KEY_POINT_LENGTH;
-        }
+        // Added by MP: the payload always carries the attestation private key. Upstream skipped it when a
+        // key was already loaded, but here a key is loaded only by this method: a key already present means
+        // an earlier install was cut short (unplugged, transport error), and that install is started over
+        // with the new key, AAGUID and chain instead of leaving the attestation unusable until a CAP reload.
+        short minLength = (short)(aaguid.length + 4 + KEY_POINT_LENGTH);
 
         if (length <= minLength) {
             if (apdu != null) {
-                sendErrorByte(apdu, FIDOConstants.CTAP1_ERR_INVALID_LENGTH);
+                sendInstallError(apdu, (byte) 0xA1, offset, length, minLength, (short) 0);
             }
             throwException(ISO7816.SW_DATA_INVALID);
         }
 
         JCSystem.beginTransaction();
         boolean success = false;
+        boolean dropOld = false;
         try {
-            attestationSwitchingEnabled = false; // We're loading a cert here and now.
+            // Added by MP: installs stay open until the chain is complete (attestationInstalled()), so an
+            // install cut short can be started again; attestationSwitchingEnabled is cleared on completion.
 
             Util.arrayCopy(params, offset, aaguid, (short) 0, (short) aaguid.length);
             offset += (short) aaguid.length;
             short amountToRead = (short)(length - aaguid.length - 2);
 
-            if (attestationKey == null) {
-                offset += loadAttestationPrivateKey(params, offset);
-                amountToRead -= KEY_POINT_LENGTH;
-            }
+            offset += loadAttestationPrivateKey(params, offset);
+            amountToRead -= KEY_POINT_LENGTH;
 
             final short expectedLength = Util.getShort(params, offset);
             offset += 2;
 
             if (amountToRead > expectedLength) {
                 if (apdu != null) {
-                    sendErrorByte(apdu, FIDOConstants.CTAP1_ERR_INVALID_LENGTH);
+                    sendInstallError(apdu, (byte) 0xA2, offset, length, amountToRead, expectedLength);
                 }
                 throwException(ISO7816.SW_DATA_INVALID);
             }
@@ -7320,13 +7339,19 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
                 throwException(ISO7816.SW_DATA_INVALID);
             }
 
-            attestationData = new byte[expectedLength];
+            // Added by MP: reuse the buffer of an install cut short when the size matches (no garbage
+            // collection on the card); otherwise the old one is freed after the transaction
+            if (attestationData == null || attestationData.length != expectedLength) {
+                dropOld = attestationData != null;
+                attestationData = new byte[expectedLength];
+            }
             filledAttestationData = amountToRead;
             Util.arrayCopy(params, offset,
                     attestationData, (short) 0, amountToRead);
 
             if (filledAttestationData == attestationData.length) {
                 // Done!
+                attestationSwitchingEnabled = false;
                 if (apdu != null) {
                     final byte[] buffer = apdu.getBuffer();
                     buffer[0] = FIDOConstants.CTAP2_OK;
@@ -7343,16 +7368,67 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
             } else {
                 JCSystem.abortTransaction();
             }
+            if (success && dropOld && JCSystem.isObjectDeletionSupported()) {
+                JCSystem.requestObjectDeletion();
+            }
         }
 
         return false;
     }
 
     private short loadAttestationPrivateKey(byte[] params, short offset) {
-        attestationKey = getECPrivKey(false, false);
+        if (attestationKey == null) {
+            // Added by MP: one key object for the applet's life (a restarted install reuses it)
+            attestationKey = getECPrivKey(false, false);
+        }
         P256Constants.setCurve(attestationKey);
         attestationKey.setS(params, offset, KEY_POINT_LENGTH);
         return KEY_POINT_LENGTH;
+    }
+
+    /**
+     * Added by MP: the basic attestation is used only once the whole certificate chain is in; with no
+     * install, or an install cut short, the authenticator self-attests (instead of a truncated x5c).
+     *
+     * @return true if an attestation key and a complete certificate chain are installed
+     */
+    private boolean attestationInstalled() {
+        return attestationKey != null && attestationKey.isInitialized()
+                && attestationData != null && filledAttestationData == attestationData.length;
+    }
+
+    /**
+     * Added by MP: a refused attestation install answers CTAP1_ERR_INVALID_LENGTH followed by what the
+     * applet computed, so an install over a new transport can be diagnosed from the host (CTAP clients
+     * only read the status byte): [0x03, where (A1 start too short / A2 chain longer than declared /
+     * A3 continuation longer than what is left), a, b, c, d] with a..d big-endian shorts.
+     */
+    /**
+     * Added by MP
+     *
+     * @return true if buf[off .. off + len) is all zeros
+     */
+    private static boolean allZero(byte[] buf, short off, short len) {
+        for (short i = 0; i < len; i++) {
+            if (buf[(short) (off + i)] != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void sendInstallError(APDU apdu, byte where, short a, short b, short c, short d) {
+        transientStorage.clearIterationPointers();
+        bufferManager.clear();
+        final byte[] buffer = apdu.getBuffer();
+        buffer[0] = FIDOConstants.CTAP1_ERR_INVALID_LENGTH;
+        buffer[1] = where;
+        Util.setShort(buffer, (short) 2, a);
+        Util.setShort(buffer, (short) 4, b);
+        Util.setShort(buffer, (short) 6, c);
+        Util.setShort(buffer, (short) 8, d);
+        apdu.setOutgoingAndSend((short) 0, (short) 10);
+        throwException(ISO7816.SW_NO_ERROR);
     }
 
     /**
@@ -7366,11 +7442,22 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
      */
     private boolean initAttestationKeyContinue(APDU apdu, byte[] buffer, short offset, short lc) {
         if (attestationData == null || filledAttestationData == attestationData.length) {
+            transientStorage.resetChainIncomingReadOffset(); // Added by MP: end the chain on error
             sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_NOT_ALLOWED);
         }
         final short amountRemaining = (short) (attestationData.length - filledAttestationData);
+        if (lc > amountRemaining && !apdu.isCommandChainingCLA()
+                && allZero(buffer, (short) (offset + amountRemaining), (short) (lc - amountRemaining))) {
+            // Added by MP: MCU bridge firmware before the fix of hid_fido2_bridge.c forwards whole CTAPHID
+            // frames, so a multi-frame message ends with the zero padding of its last frame: on the last
+            // block, zeros past the declared chain length are that padding and are dropped
+            lc = amountRemaining;
+        }
         if (lc > amountRemaining) {
-            sendErrorByte(apdu, FIDOConstants.CTAP1_ERR_INVALID_LENGTH);
+            // Added by MP: end the chain, otherwise every later command (getInfo...) lands here as
+            // certificate data until the token is unplugged; the install can be started again
+            transientStorage.resetChainIncomingReadOffset();
+            sendInstallError(apdu, (byte) 0xA3, offset, lc, filledAttestationData, (short) attestationData.length);
         }
         JCSystem.beginTransaction();
         boolean ok = false;
