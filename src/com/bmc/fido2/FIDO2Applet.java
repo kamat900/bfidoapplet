@@ -1380,6 +1380,11 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
         return rpIdLen;
     }
 
+    /** Random bytes for BioManager (the fingerprint nonce). */
+    void bioRandomData(byte[] buf, short off, short len) {
+        random.generateData(buf, off, len);
+    }
+
     /**
      * Hand-spun implementation of HMAC-SHA256, to work around lack of hardware support
      *
@@ -1392,7 +1397,7 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
      * @param outputBuff Buffer into which output should be written - must have 32 bytes available
      * @param outputOff Write index into output buffer
      */
-    private void hmacSha256(APDU apdu, byte[] keyBuff, short keyOff,
+    void hmacSha256(APDU apdu, byte[] keyBuff, short keyOff,
                             byte[] content, short contentOff, short contentLen,
                             byte[] outputBuff, short outputOff) {
         final short scratchAmt = (short) ((contentLen < 32 ? 32 : contentLen) + 64);

@@ -111,6 +111,14 @@ public abstract class FIDOConstants {
     public static final byte SC_BIO_REG_MODEL = 0x0A;
     public static final byte SC_BIO_LED_CONTROL = 0x0B;
     public static final byte SC_BIO_GET_ENROLL_IMAGE = 0x0C;
+    /** Capture + search in a page range; result MACed with K_bio over a card nonce (firmware bio_mac.c). */
+    public static final byte SC_BIO_VERIFY_RANGE = 0x10;
+    /** MCU hands its K_bio to the card (only the MCU can send 80 F1). Accepted once, until authenticatorReset. */
+    public static final byte SC_BIO_GET_PAIRING_KEY = 0x11;
+    /** MAC label of SC_BIO_VERIFY_RANGE results: "SUSB-BIO-V1". */
+    public static final byte[] SC_BIO_MAC_LABEL = {
+            (byte) 'S', (byte) 'U', (byte) 'S', (byte) 'B', (byte) '-', (byte) 'B',
+            (byte) 'I', (byte) 'O', (byte) '-', (byte) 'V', (byte) '1'};
 
     // Bio enrollment subCommandParams map keys (also used in templateInfos entries per CTAP2.1 spec)
     public static final byte BIO_SUBCMD_PARAM_TEMPLATE_ID = 0x01;

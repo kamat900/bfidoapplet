@@ -64,13 +64,28 @@ final class BioManager {
     private static final byte BIO_PHASE_STORE          = 5;
     private static final byte BIO_PHASE_DELETE         = 6;
 
-    // UV verification phases (biometric user verification for makeCredential/getAssertion)
-    private static final byte BIO_PHASE_UV_CAPTURE     = 7;
-    private static final byte BIO_PHASE_UV_GENCHAR     = 8;
-    private static final byte BIO_PHASE_UV_SEARCH      = 9;
+    // Phases 7..9 were the unauthenticated UV flow (capture, genchar, search pages 0..100); see 12/13.
 
     // Sensor validation phase (verify templates exist in sensor on getInfo)
     private static final byte BIO_PHASE_CHECK_ENROLLED = 10;
+
+    // MACed UV (replaces UV_CAPTURE/GENCHAR/SEARCH, which trusted unauthenticated results and searched
+    // pages 0..100, i.e. any finger stored on the sensor, not only this applet's page 10).
+    private static final byte BIO_PHASE_UV_GET_KEY     = 12; // waiting for the MCU's K_bio (first UV only)
+    private static final byte BIO_PHASE_UV_VERIFY      = 13; // waiting for the MACed VERIFY_RANGE result
+
+    private static final short BIO_KEY_LEN = 32;
+    private static final short BIO_NONCE_LEN = 16;
+    private static final short BIO_MAC_LEN = 16;
+    private static final short BIO_VERIFY_RESULT_LEN = (short) (5 + BIO_MAC_LEN); // matched page2 score2 mac16
+    private static final byte BIO_VERIFY_TIMEOUT_S = 10;
+
+    /** K_bio shared with this S-USB's MCU; set once by SC_BIO_GET_PAIRING_KEY, cleared by authenticatorReset. */
+    private byte[] bioKey;
+    private boolean bioPaired;
+    /** Nonce of the pending VERIFY_RANGE. Persistent to spare RAM; single use is enforced by the transient
+     *  armed flag bioUvFailCount[1], which a power cycle or a consumed result clears. */
+    private byte[] bioNonce;
 
     // Added by MP: clear any stale sensor template (page 10) at the start of a fresh enrollment,
     // so re-installing the applet (which wipes bioEnrolled) doesn't collide with a template still
@@ -117,15 +132,19 @@ final class BioManager {
         bioEnrolled = false;
         bioTemplateFriendlyName = new byte[FIDOConstants.BIO_MAX_FRIENDLY_NAME_LEN];
         bioTemplateFriendlyNameLen = 0;
-        // Added by MP: transient UV failure counter (resets on power cycle)
-        bioUvFailCount = JCSystem.makeTransientByteArray((short) 1, JCSystem.CLEAR_ON_RESET);
+        // Added by MP: transient UV failure counter (resets on power cycle).
+        // [1] = a VERIFY_RANGE nonce is armed and may be consumed once.
+        bioUvFailCount = JCSystem.makeTransientByteArray((short) 2, JCSystem.CLEAR_ON_RESET);
+        bioKey = new byte[BIO_KEY_LEN];
+        bioNonce = new byte[BIO_NONCE_LEN];
+        bioPaired = false;
     }
 
     /**
      * Start biometric UV verification via sensor control protocol.
      * Saves the pending command state and requests a fingerprint capture
      * from the MCU sensor. The multi-round-trip flow continues in
-     * handleBioSensorResult() through phases UV_CAPTURE → UV_GENCHAR → UV_SEARCH.
+     * handleBioSensorResult() through phases UV_GET_KEY (first UV only) → UV_VERIFY.
      *
      * On success, handleBioSensorResult re-dispatches the pending command
      * with bioUvVerified=true, so makeCredential/getAssertion proceeds with UV flag set.
@@ -133,15 +152,95 @@ final class BioManager {
      * @param apdu Request/response object
      */
     private void startBioUvVerification(APDU apdu) {
-        bioEnrollPhase = BIO_PHASE_UV_CAPTURE;
+        if (!bioPaired) {
+            // First UV on this card: ask the MCU for K_bio. Only the MCU can answer (80 F1 from the host is
+            // refused by the firmware, and the card is wired to the MCU), and the key is taken only once.
+            bioEnrollPhase = BIO_PHASE_UV_GET_KEY;
+            byte[] apduBuf = apdu.getBuffer();
+            apduBuf[0] = FIDOConstants.SC_BIO_GET_PAIRING_KEY;
+            apduBuf[1] = 0x00;
+            apdu.setOutgoing();
+            apdu.setOutgoingLength((short) 2);
+            apdu.sendBytes((short) 0, (short) 2);
+            ISOException.throwIt(FIDOConstants.SW_BIO_SENSOR_CONTROL);
+        }
+        sendVerifyRange(apdu);
+    }
+
+    /**
+     * Asks the MCU for one capture + search on this applet's page only, with a fresh nonce. The answer is
+     * trusted only if its HMAC under K_bio checks (handleBioSensorResult, BIO_PHASE_UV_VERIFY).
+     * Request: [0x10][0x00][nonce16][start2][count2][timeout1].
+     */
+    private void sendVerifyRange(APDU apdu) {
+        bioEnrollPhase = BIO_PHASE_UV_VERIFY;
+        applet.bioRandomData(bioNonce, (short) 0, BIO_NONCE_LEN);
+        bioUvFailCount[1] = 1;
+
         byte[] apduBuf = apdu.getBuffer();
-        apduBuf[0] = FIDOConstants.SC_BIO_CAPTURE_IMAGE;
+        apduBuf[0] = FIDOConstants.SC_BIO_VERIFY_RANGE;
         apduBuf[1] = 0x00;
+        Util.arrayCopyNonAtomic(bioNonce, (short) 0, apduBuf, (short) 2, BIO_NONCE_LEN);
+        Util.setShort(apduBuf, (short) 18, bioEnrollPageId); // start page = this applet's page (10)
+        Util.setShort(apduBuf, (short) 20, (short) 1);       // count = 1
+        apduBuf[22] = BIO_VERIFY_TIMEOUT_S;
         apdu.setOutgoing();
-        apdu.setOutgoingLength((short) 2);
-        apdu.sendBytes((short) 0, (short) 2);
+        apdu.setOutgoingLength((short) 23);
+        apdu.sendBytes((short) 0, (short) 23);
         ISOException.throwIt(FIDOConstants.SW_BIO_SENSOR_CONTROL);
     }
+
+    /**
+     * Checks a VERIFY_RANGE result in the APDU buffer:
+     * HMAC-SHA256(K_bio, "SUSB-BIO-V1" | 0x10 | nonce16 | start2 | count2 | sensorSW2 | result5)[0..16]
+     * must equal the MAC that follows result5, matched must be 1 and the page must be this applet's.
+     * Consumes the nonce whatever the outcome.
+     */
+    private boolean verifyRangeResultOk(APDU apdu, short sensorSW, short dataLen) {
+        final boolean armed = bioUvFailCount[1] != 0;
+        bioUvFailCount[1] = 0;
+        if (!armed || !bioPaired || dataLen < BIO_VERIFY_RESULT_LEN) {
+            Util.arrayFillNonAtomic(bioNonce, (short) 0, BIO_NONCE_LEN, (byte) 0);
+            return false;
+        }
+        byte[] apduBytes = apdu.getBuffer();
+        short cdata = apdu.getOffsetCdata();
+
+        applet.bufferManager.clear();
+        applet.bufferManager.initializeAPDU(apdu);
+        final short scratchAmt = 96; // msg 0..38 | hmac 48..79 | received mac 80..95
+        short handle = applet.bufferManager.allocate(apdu, scratchAmt,
+                (byte) (BufferManager.MEMORY_BUFFER | BufferManager.FLASH));
+        byte[] buf = applet.bufferManager.getBufferForHandle(apdu, handle);
+        short off = applet.bufferManager.getOffsetForHandle(handle);
+
+        short m = off;
+        m = Util.arrayCopyNonAtomic(FIDOConstants.SC_BIO_MAC_LABEL, (short) 0, buf, m,
+                (short) FIDOConstants.SC_BIO_MAC_LABEL.length);
+        buf[m++] = FIDOConstants.SC_BIO_VERIFY_RANGE;
+        m = Util.arrayCopyNonAtomic(bioNonce, (short) 0, buf, m, BIO_NONCE_LEN);
+        m = Util.setShort(buf, m, bioEnrollPageId);
+        m = Util.setShort(buf, m, (short) 1);
+        m = Util.setShort(buf, m, sensorSW);
+        m = Util.arrayCopyNonAtomic(apduBytes, cdata, buf, m, (short) 5);
+        Util.arrayCopyNonAtomic(apduBytes, (short) (cdata + 5), buf, (short) (off + 80), BIO_MAC_LEN);
+
+        applet.hmacSha256(apdu, bioKey, (short) 0, buf, off, (short) (m - off), buf, (short) (off + 48));
+
+        byte diff = 0;
+        for (short i = 0; i < BIO_MAC_LEN; i++) {
+            diff |= (byte) (buf[(short) (off + 48 + i)] ^ buf[(short) (off + 80 + i)]);
+        }
+        Util.arrayFillNonAtomic(buf, off, scratchAmt, (byte) 0);
+        applet.bufferManager.release(apdu, handle, scratchAmt);
+        Util.arrayFillNonAtomic(bioNonce, (short) 0, BIO_NONCE_LEN, (byte) 0);
+
+        return diff == 0
+                && sensorSW == (short) 0x9000
+                && apduBytes[cdata] == 0x01
+                && Util.getShort(apduBytes, (short) (cdata + 1)) == bioEnrollPageId;
+    }
+
 
     /**
      * Handles authenticatorBioEnrollment (0x09) CTAP2.1 command.
@@ -572,53 +671,27 @@ final class BioManager {
 
             // ─── UV Verification Phases (biometric user verification) ───
 
-            case BIO_PHASE_UV_CAPTURE:
-                // Result of CaptureImage for UV verification
-                if (sensorSW != (short) 0x9000) {
-                    bioEnrollPhase = BIO_PHASE_IDLE;
-                    bioUvPendingCmd = 0;
-                    applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_OPERATION_DENIED);
-                    return;
-                }
-                // Image captured → generate template in buffer 1
-                bioEnrollPhase = BIO_PHASE_UV_GENCHAR;
-                apduBytes[0] = FIDOConstants.SC_BIO_GENERATE_TEMPLATE;
-                apduBytes[1] = 0x01; // buffer_id = 1
-                apdu.setOutgoing();
-                apdu.setOutgoingLength((short) 2);
-                apdu.sendBytes((short) 0, (short) 2);
-                ISOException.throwIt(FIDOConstants.SW_BIO_SENSOR_CONTROL);
-                break;
-
-            case BIO_PHASE_UV_GENCHAR:
-                // Result of GenChar for UV verification
-                if (sensorSW != (short) 0x9000) {
-                    bioEnrollPhase = BIO_PHASE_IDLE;
-                    bioUvPendingCmd = 0;
-                    applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_OPERATION_DENIED);
-                    return;
-                }
-                // Template generated → search enrolled templates for match
-                bioEnrollPhase = BIO_PHASE_UV_SEARCH;
-                apduBytes[0] = FIDOConstants.SC_BIO_SEARCH_FINGER;
-                apduBytes[1] = 0x00;
-                // Data: [buffer_id=1] [start_page_hi=0] [start_page_lo=0] [count_hi] [count_lo]
-                apduBytes[2] = 0x01; // buffer_id
-                apduBytes[3] = 0x00;
-                apduBytes[4] = 0x00; // start_page = 0
-                apduBytes[5] = 0x00;
-                apduBytes[6] = (byte) 0x64; // page_count = 100 (search all)
-                apdu.setOutgoing();
-                apdu.setOutgoingLength((short) 7);
-                apdu.sendBytes((short) 0, (short) 7);
-                ISOException.throwIt(FIDOConstants.SW_BIO_SENSOR_CONTROL);
-                break;
-
-            case BIO_PHASE_UV_SEARCH:
-                // Result of Search for UV verification
+            case BIO_PHASE_UV_GET_KEY:
+                // K_bio from the MCU, first UV only. Taken once: a paired applet never replaces its key
+                // here (authenticatorReset clears it).
                 bioEnrollPhase = BIO_PHASE_IDLE;
-                if (sensorSW == (short) 0x9000 && dataLen >= 1
-                    && apduBytes[apdu.getOffsetCdata()] == 0x01) {
+                if (sensorSW != (short) 0x9000 || dataLen != BIO_KEY_LEN || bioPaired) {
+                    bioUvPendingCmd = 0;
+                    applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_OPERATION_DENIED);
+                    return;
+                }
+                JCSystem.beginTransaction();
+                Util.arrayCopy(apduBytes, apdu.getOffsetCdata(), bioKey, (short) 0, BIO_KEY_LEN);
+                bioPaired = true;
+                JCSystem.commitTransaction();
+                Util.arrayFillNonAtomic(apduBytes, apdu.getOffsetCdata(), BIO_KEY_LEN, (byte) 0);
+                sendVerifyRange(apdu);
+                break;
+
+            case BIO_PHASE_UV_VERIFY:
+                // MACed VERIFY_RANGE result: trusted only if the HMAC under K_bio checks
+                bioEnrollPhase = BIO_PHASE_IDLE;
+                if (verifyRangeResultOk(apdu, sensorSW, dataLen)) {
                     // Fingerprint matched — UV verified!
                     bioUvVerified = true;
                     bioUvFailCount[0] = 0; // Added by MP: reset UV retry counter on success
@@ -1013,5 +1086,9 @@ final class BioManager {
         bioEnrolled = false;
         bioEnrollPageId = 10;
         bioTemplateFriendlyNameLen = 0;
+        // Forget K_bio too: the next UV takes the MCU's current key again (e.g. after the S-USB itself
+        // was factory reset and made a new one).
+        Util.arrayFillNonAtomic(bioKey, (short) 0, BIO_KEY_LEN, (byte) 0);
+        bioPaired = false;
     }
 }
