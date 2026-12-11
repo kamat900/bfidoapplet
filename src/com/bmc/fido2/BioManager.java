@@ -84,7 +84,7 @@ final class BioManager {
     private byte[] bioKey;
     private boolean bioPaired;
     /** Nonce of the pending VERIFY_RANGE. Persistent to spare RAM; single use is enforced by the transient
-     *  armed flag bioUvFailCount[1], which a power cycle or a consumed result clears. */
+     *  armed flag bioUvArmed[0], which a power cycle or a consumed result clears. */
     private byte[] bioNonce;
 
     // Added by MP: clear any stale sensor template (page 10) at the start of a fresh enrollment,
@@ -102,11 +102,23 @@ final class BioManager {
     private byte bioUvPendingCmd;
     private short bioUvPendingLc;
 
+    // Added by MP: user presence vs user verification. A request that needs only presence (no
+    // pinUvAuthParam, uv not requested, alwaysUv off) is satisfied by ANY captured finger: an
+    // authenticated VERIFY_RANGE result with SW 9000 proves a finger touched the sensor even when it did
+    // not match page 10. bioPresenceOnly records which kind of request is waiting for the sensor;
+    // bioUpVerified is the one-shot "a finger touched" flag the re-dispatched command consumes (UP=1,
+    // UV=0). Both are persistent to spare RAM and are cleared on SELECT/DESELECT like bioUvVerified.
+    private boolean bioPresenceOnly;
+    private boolean bioUpVerified;
+
     // Added by MP: built-in UV (fingerprint) retry tracking for the standards-compliant
-    // getPinUvAuthTokenUsingUvWithPermissions / getUVRetries flow. Transient (CLEAR_ON_RESET):
-    // failures reset to zero on power cycle, matching CTAP2.1 uvRetries semantics.
+    // getPinUvAuthTokenUsingUvWithPermissions / getUVRetries flow. Persistent (CTAP 2.1 §6.5.5.7):
+    // uvRetries must survive a power cycle, otherwise unplugging the S-USB gave an attacker 5 fresh
+    // attempts every time. Reset by a matching finger or by a correct PIN (resetUvRetries()).
     private static final byte BIO_UV_MAX_RETRIES = 5;
-    private byte[] bioUvFailCount;
+    private byte bioUvFails;
+    /** [0] = a VERIFY_RANGE nonce is armed and may be consumed once (transient, CLEAR_ON_RESET). */
+    private byte[] bioUvArmed;
 
     /**
      * Flag indicating that a reset command is pending after bio sensor
@@ -132,9 +144,12 @@ final class BioManager {
         bioEnrolled = false;
         bioTemplateFriendlyName = new byte[FIDOConstants.BIO_MAX_FRIENDLY_NAME_LEN];
         bioTemplateFriendlyNameLen = 0;
-        // Added by MP: transient UV failure counter (resets on power cycle).
-        // [1] = a VERIFY_RANGE nonce is armed and may be consumed once.
-        bioUvFailCount = JCSystem.makeTransientByteArray((short) 2, JCSystem.CLEAR_ON_RESET);
+        // Added by MP: [0] = a VERIFY_RANGE nonce is armed and may be consumed once. The UV failure
+        // count that used to live here is now the persistent bioUvFails (1 byte of RAM saved).
+        bioUvArmed = JCSystem.makeTransientByteArray((short) 1, JCSystem.CLEAR_ON_RESET);
+        bioUvFails = 0;
+        bioPresenceOnly = false;
+        bioUpVerified = false;
         bioKey = new byte[BIO_KEY_LEN];
         bioNonce = new byte[BIO_NONCE_LEN];
         bioPaired = false;
@@ -175,7 +190,7 @@ final class BioManager {
     private void sendVerifyRange(APDU apdu) {
         bioEnrollPhase = BIO_PHASE_UV_VERIFY;
         applet.bioRandomData(bioNonce, (short) 0, BIO_NONCE_LEN);
-        bioUvFailCount[1] = 1;
+        bioUvArmed[0] = 1;
 
         byte[] apduBuf = apdu.getBuffer();
         apduBuf[0] = FIDOConstants.SC_BIO_VERIFY_RANGE;
@@ -190,40 +205,41 @@ final class BioManager {
         ISOException.throwIt(FIDOConstants.SW_BIO_SENSOR_CONTROL);
     }
 
-    /**
-     * Checks a VERIFY_RANGE result in the APDU buffer:
-     * HMAC-SHA256(K_bio, "SUSB-BIO-V1" | 0x10 | nonce16 | start2 | count2 | sensorSW2 | result5)[0..16]
-     * must equal the MAC that follows result5, matched must be 1 and the page must be this applet's.
-     * Consumes the nonce whatever the outcome.
-     */
-    /** verifyRangeResult(): the finger matched; the pending command may run. */
+    /** verifyRangeResult(): the finger matched this applet's page; the pending command may run with UV. */
     private static final byte UV_RESULT_MATCH = 0;
-    /** No match, or a result that does not authenticate: counts as a failed attempt. */
+    /** Authenticated SW 9000 with matched=0: a finger WAS captured but it is not the enrolled one.
+     *  User presence, not verification. Counts as a failed UV attempt while a finger is enrolled. */
     private static final byte UV_RESULT_NO_MATCH = 1;
     /** Authenticated "nothing to judge": timeout, no finger, poor image, sensor error, host cancel.
      *  Not counted (CTAP 2.1 §6.5.5.7 decrements uvRetries on a real mismatch only). */
     private static final byte UV_RESULT_NO_SAMPLE = 2;
-
-    private byte verifyRangeResult(APDU apdu, short sensorSW, short dataLen) {
-        if (!verifyRangeResultOk(apdu, sensorSW, dataLen)) {
-            return UV_RESULT_NO_MATCH;
-        }
-        if (sensorSW == (short) 0x9000) {
-            return UV_RESULT_MATCH;
-        }
-        return UV_RESULT_NO_SAMPLE;
-    }
+    /** Not armed, not paired, truncated, or an authenticated but inconsistent result. Never presence;
+     *  counts as a failed attempt for a UV-required request (as before). */
+    private static final byte UV_RESULT_INVALID = 3;
+    /** Added by MP: the HMAC under K_bio does not verify. Either a forged result or the MCU now holds a
+     *  different K_bio (the S-USB factory reset erases it): the key is forgotten, see BIO_PHASE_UV_VERIFY. */
+    private static final byte UV_RESULT_BAD_MAC = 4;
+    /** Added by MP: the MCU answered SW 6F08 (not paired) without a result: it has no K_bio any more. */
+    private static final byte UV_RESULT_NOT_PAIRED = 5;
 
     /**
-     * MAC check of a VERIFY_RANGE result. True when the MAC checks and either the finger matched this
-     * applet's page (SW 9000) or the sensor reported no usable sample (SW 6F01/6F02/6F03/6F05, matched=0).
+     * Checks a VERIFY_RANGE result in the APDU buffer:
+     * HMAC-SHA256(K_bio, "SUSB-BIO-V1" | 0x10 | nonce16 | start2 | count2 | sensorSW2 | result5)[0..16]
+     * must equal the MAC that follows result5 (result5 = matched1 page2 score2).
+     * Consumes the nonce whatever the outcome.
+     *
+     * @return one of the UV_RESULT_* codes
      */
-    private boolean verifyRangeResultOk(APDU apdu, short sensorSW, short dataLen) {
-        final boolean armed = bioUvFailCount[1] != 0;
-        bioUvFailCount[1] = 0;
+    private byte verifyRangeResult(APDU apdu, short sensorSW, short dataLen) {
+        final boolean armed = bioUvArmed[0] != 0;
+        bioUvArmed[0] = 0;
         if (!armed || !bioPaired || dataLen < BIO_VERIFY_RESULT_LEN) {
             Util.arrayFillNonAtomic(bioNonce, (short) 0, BIO_NONCE_LEN, (byte) 0);
-            return false;
+            // Added by MP: "not paired" from the MCU itself (no result data to authenticate)
+            if (armed && bioPaired && sensorSW == (short) 0x6F08) {
+                return UV_RESULT_NOT_PAIRED;
+            }
+            return UV_RESULT_INVALID;
         }
         byte[] apduBytes = apdu.getBuffer();
         short cdata = apdu.getOffsetCdata();
@@ -258,15 +274,23 @@ final class BioManager {
         Util.arrayFillNonAtomic(bioNonce, (short) 0, BIO_NONCE_LEN, (byte) 0);
 
         if (diff != 0) {
-            return false;
+            return UV_RESULT_BAD_MAC;
         }
+        final byte matched = apduBytes[cdata];
         if (sensorSW == (short) 0x9000) {
-            return apduBytes[cdata] == 0x01
-                    && Util.getShort(apduBytes, (short) (cdata + 1)) == bioEnrollPageId;
+            if (matched == 0x01 && Util.getShort(apduBytes, (short) (cdata + 1)) == bioEnrollPageId) {
+                return UV_RESULT_MATCH;
+            }
+            // Added by MP: a finger was captured and searched, it just is not ours (or nothing is
+            // enrolled at all): user presence without verification.
+            return matched == 0x00 ? UV_RESULT_NO_MATCH : UV_RESULT_INVALID;
         }
-        return apduBytes[cdata] == 0x00
+        if (matched == 0x00
                 && (sensorSW == (short) 0x6F01 || sensorSW == (short) 0x6F02
-                    || sensorSW == (short) 0x6F03 || sensorSW == (short) 0x6F05);
+                    || sensorSW == (short) 0x6F03 || sensorSW == (short) 0x6F05)) {
+            return UV_RESULT_NO_SAMPLE;
+        }
+        return UV_RESULT_INVALID;
     }
 
 
@@ -501,9 +525,11 @@ final class BioManager {
      * This process repeats until the applet returns a final SW=0x9000 response.
      */
     private void bioEnrollBeginWithSensor(APDU apdu) {
-        // Single-slot: if already enrolled, must remove first
+        // Single-slot: if already enrolled, must remove first.
+        // Added by MP: CTAP 2.1 §6.7.2 names the error for a full fingerprint store FP_DATABASE_FULL
+        // (0x41); KEY_STORE_FULL is for discoverable credentials.
         if (bioEnrolled) {
-            applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_KEY_STORE_FULL);
+            applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_FP_DATABASE_FULL);
             return;
         }
         // Start enrollment session with fixed page ID
@@ -616,7 +642,10 @@ final class BioManager {
                 // If search found match (sensorSW=0x9000 and data[0]=0x01) → duplicate
                 if (sensorSW == (short) 0x9000 && dataLen >= 1
                     && apduBytes[apdu.getOffsetCdata()] == 0x01) {
-                    bioEnrollActive = false;
+                    // Added by MP: CTAP 2.1 §6.7 - a duplicate sample is only a sample status
+                    // (lastEnrollSampleStatus = duplicate); the enrollment stays active, the platform
+                    // asks for another enrollCaptureNextSample with the same templateId. Ending the
+                    // session here made the next captureNext fail with NOT_ALLOWED.
                     bioEnrollPhase = BIO_PHASE_IDLE;
                     bioSendEnrollResponse(apdu, FIDOConstants.BIO_SAMPLE_EXISTS);
                     return;
@@ -704,7 +733,17 @@ final class BioManager {
                 // here (authenticatorReset clears it).
                 bioEnrollPhase = BIO_PHASE_IDLE;
                 if (sensorSW != (short) 0x9000 || dataLen != BIO_KEY_LEN || bioPaired) {
+                    if (bioPresenceOnly && !bioEnrolled && !bioPaired) {
+                        // Added by MP: nothing enrolled and the MCU cannot pair (older firmware, no K_bio):
+                        // keep the behaviour from before the presence check (UP without a touch) rather
+                        // than make every registration/sign-in fail on such a device.
+                        bioPresenceOnly = false;
+                        bioUpVerified = true;
+                        redispatchPending(apdu);
+                        return;
+                    }
                     bioUvPendingCmd = 0;
+                    bioPresenceOnly = false;
                     applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_OPERATION_DENIED);
                     return;
                 }
@@ -719,60 +758,75 @@ final class BioManager {
             case BIO_PHASE_UV_VERIFY: {
                 // MACed VERIFY_RANGE result: trusted only if the HMAC under K_bio checks
                 bioEnrollPhase = BIO_PHASE_IDLE;
+                final boolean presenceOnly = bioPresenceOnly;
+                bioPresenceOnly = false;
                 final byte uvResult = verifyRangeResult(apdu, sensorSW, dataLen);
+
+                if (uvResult == UV_RESULT_BAD_MAC || uvResult == UV_RESULT_NOT_PAIRED) {
+                    // Added by MP: K_bio recovery. The S-USB factory reset erases the MCU's K_bio, so after
+                    // one the MCU answers "not paired" (6F08) or MACs with a new key. Forget ours so the next
+                    // UV fetches the key again via SC_BIO_GET_PAIRING_KEY (0x11). Trade-off: this is
+                    // trust-on-first-use again, exactly like the first pairing - only the MCU can send
+                    // 80 F1 to the card (it is soldered behind the MCU and the firmware refuses host-sent
+                    // F0/F1/E2), so whoever can make us re-pair already controls the MCU, which could
+                    // equally have lied in the first pairing. A MAC failure on a UV-required request
+                    // still costs an attempt below, so re-pairing cannot be used to try fingers for free.
+                    forgetBioKey();
+                }
+
                 if (uvResult == UV_RESULT_NO_SAMPLE) {
                     // Timeout / no finger / cancel: not a failed match, so no retry is spent.
                     bioUvPendingCmd = 0;
                     applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_USER_ACTION_TIMEOUT);
                     return;
                 }
+
                 if (uvResult == UV_RESULT_MATCH) {
-                    // Fingerprint matched — UV verified!
-                    bioUvVerified = true;
-                    bioUvFailCount[0] = 0; // Added by MP: reset UV retry counter on success
-                    byte pendingCmd = bioUvPendingCmd;
-                    short pendingLc = bioUvPendingLc;
-                    bioUvPendingCmd = 0;
-                    bioUvPendingLc = 0;
-
-                    // Clear applet.bufferManager and re-initialize APDU buffer for clean re-entry
-                    applet.bufferManager.clear();
-                    applet.bufferManager.initializeAPDU(apdu);
-                    applet.bufferManager.informAPDUBufferAvailability(apdu, (short) 0xFF);
-
-                    // Re-dispatch the pending command from saved applet.bufferMem data
-                    if (pendingCmd == FIDOConstants.CMD_MAKE_CREDENTIAL) {
-                        applet.makeCredential(apdu, pendingLc, applet.bufferMem);
-                    } else if (pendingCmd == FIDOConstants.CMD_GET_ASSERTION) {
-                        applet.getAssertion(apdu, pendingLc, applet.bufferMem, (short) 0);
-                    } else if (pendingCmd == FIDOConstants.CMD_CLIENT_PIN) {
-                        // Added by MP: re-dispatch getPinUvAuthTokenUsingUvWithPermissions
-                        applet.clientPINSubcommand(apdu, applet.bufferMem, pendingLc);
+                    if (presenceOnly && isUvBlocked()) {
+                        // Added by MP: a presence-only request may not unblock UV by matching: UV stays
+                        // blocked until a correct PIN (CTAP 2.1 §6.5.5.7). The touch still counts as presence.
+                        bioUpVerified = true;
                     } else {
-                        bioUvVerified = false;
-                        applet.sendErrorByte(apdu, FIDOConstants.CTAP1_ERR_OTHER);
+                        // Fingerprint matched — UV verified!
+                        bioUvVerified = true;
+                        resetUvRetries(); // Added by MP: reset UV retry counter on success
                     }
-                } else {
-                    // No match — UV verification failed
-                    byte failedCmd = bioUvPendingCmd; // Added by MP
-                    bioUvPendingCmd = 0;
-                    // Added by MP: count the failure on EVERY path (token and ad-hoc). Previously only the
-                    // clientPIN token path was counted, so fingerprint matching via makeCredential/getAssertion
-                    // could be retried without limit.
-                    if (bioUvFailCount[0] < BIO_UV_MAX_RETRIES) {
-                        bioUvFailCount[0]++;
-                    }
-                    if (bioUvFailCount[0] >= BIO_UV_MAX_RETRIES) {
-                        // Retries exhausted for this power cycle, on either path
-                        applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_UV_BLOCKED);
-                    } else if (failedCmd == FIDOConstants.CMD_CLIENT_PIN) {
-                        // Standards token flow expects a UV-specific error
-                        applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_UV_INVALID);
-                    } else {
-                        // Ad-hoc UV path: keep the original error code so existing clients behave the same
-                        applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_OPERATION_DENIED);
-                    }
+                    redispatchPending(apdu);
+                    return;
                 }
+
+                if (uvResult == UV_RESULT_NO_MATCH) {
+                    // A finger was captured but it is not the enrolled one. Added by MP: count it even for
+                    // a presence-only request while a finger is enrolled - such a request still gets UV on
+                    // a match, so not counting would allow unlimited matching attempts through it.
+                    if (bioEnrolled) {
+                        countUvFailure();
+                    }
+                    if (presenceOnly) {
+                        // Added by MP: user presence is proven, verification is not (UP=1, UV=0).
+                        bioUpVerified = true;
+                        redispatchPending(apdu);
+                        return;
+                    }
+                    sendUvFailure(apdu, false);
+                    return;
+                }
+
+                if (uvResult == UV_RESULT_NOT_PAIRED && presenceOnly && !bioEnrolled) {
+                    // Added by MP: same fallback as an unpairable MCU in BIO_PHASE_UV_GET_KEY
+                    bioUpVerified = true;
+                    redispatchPending(apdu);
+                    return;
+                }
+
+                // INVALID / BAD_MAC / NOT_PAIRED: never user presence.
+                if (presenceOnly || uvResult == UV_RESULT_NOT_PAIRED) {
+                    // "Not paired" says nothing about the finger, so it costs no UV attempt.
+                    bioUvPendingCmd = 0;
+                    applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_OPERATION_DENIED);
+                    return;
+                }
+                sendUvFailure(apdu, true);
                 return;
             }
 
@@ -781,6 +835,81 @@ final class BioManager {
                 bioEnrollPhase = BIO_PHASE_IDLE;
                 applet.sendErrorByte(apdu, FIDOConstants.CTAP1_ERR_OTHER);
                 break;
+        }
+    }
+
+    /**
+     * Added by MP: re-dispatches the command that was paused for the fingerprint, after bioUvVerified or
+     * bioUpVerified has been set. Shared by the match, presence and no-pairing-fallback paths.
+     */
+    private void redispatchPending(APDU apdu) {
+        byte pendingCmd = bioUvPendingCmd;
+        short pendingLc = bioUvPendingLc;
+        bioUvPendingCmd = 0;
+        bioUvPendingLc = 0;
+
+        // Clear applet.bufferManager and re-initialize APDU buffer for clean re-entry
+        applet.bufferManager.clear();
+        applet.bufferManager.initializeAPDU(apdu);
+        applet.bufferManager.informAPDUBufferAvailability(apdu, (short) 0xFF);
+
+        // Re-dispatch the pending command from saved applet.bufferMem data
+        if (pendingCmd == FIDOConstants.CMD_MAKE_CREDENTIAL) {
+            applet.makeCredential(apdu, pendingLc, applet.bufferMem);
+        } else if (pendingCmd == FIDOConstants.CMD_GET_ASSERTION) {
+            applet.getAssertion(apdu, pendingLc, applet.bufferMem, (short) 0);
+        } else if (pendingCmd == FIDOConstants.CMD_CLIENT_PIN) {
+            // Added by MP: re-dispatch getPinUvAuthTokenUsingUvWithPermissions
+            applet.clientPINSubcommand(apdu, applet.bufferMem, pendingLc);
+        } else if (pendingCmd == FIDOConstants.CMD_AUTHENTICATOR_SELECTION) {
+            // Added by MP: authenticatorSelection waits for a touch too
+            applet.authenticatorSelection(apdu);
+        } else {
+            bioUvVerified = false;
+            bioUpVerified = false;
+            applet.sendErrorByte(apdu, FIDOConstants.CTAP1_ERR_OTHER);
+        }
+    }
+
+    /** Added by MP: drops K_bio so the next UV asks the MCU for it again (SC_BIO_GET_PAIRING_KEY). */
+    private void forgetBioKey() {
+        // Unpair first: a tear between the two steps then leaves "unpaired" (re-pair next time), never
+        // "paired with a zeroed key".
+        bioPaired = false;
+        Util.arrayFillNonAtomic(bioKey, (short) 0, BIO_KEY_LEN, (byte) 0);
+    }
+
+    /** Added by MP: one failed built-in UV attempt. @return true if UV is now blocked */
+    private boolean countUvFailure() {
+        if (bioUvFails < BIO_UV_MAX_RETRIES) {
+            bioUvFails++;
+        }
+        return bioUvFails >= BIO_UV_MAX_RETRIES;
+    }
+
+    /**
+     * Added by MP: answers a failed UV-required request (the pending command is dropped).
+     *
+     * @param count true to count the attempt here (false when the caller already counted it)
+     */
+    private void sendUvFailure(APDU apdu, boolean count) {
+        final byte failedCmd = bioUvPendingCmd;
+        bioUvPendingCmd = 0;
+        // Added by MP: count the failure on EVERY path (token and ad-hoc). Previously only the
+        // clientPIN token path was counted, so fingerprint matching via makeCredential/getAssertion
+        // could be retried without limit.
+        if (count) {
+            countUvFailure();
+        }
+        if (isUvBlocked()) {
+            // Retries exhausted, on either path, until a correct PIN resets them
+            applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_UV_BLOCKED);
+        } else if (failedCmd == FIDOConstants.CMD_CLIENT_PIN) {
+            // Standards token flow expects a UV-specific error
+            applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_UV_INVALID);
+        } else {
+            // Ad-hoc UV path: keep the original error code so existing clients behave the same
+            applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_OPERATION_DENIED);
         }
     }
 
@@ -1001,7 +1130,9 @@ final class BioManager {
             case (short) 0x6F02: return FIDOConstants.BIO_SAMPLE_NO_USER_ACTIVITY;
             case (short) 0x6F03: return FIDOConstants.BIO_SAMPLE_POOR_QUALITY;
             case (short) 0x6F04: return FIDOConstants.BIO_SAMPLE_EXISTS;
-            case (short) 0x6F05: return FIDOConstants.BIO_SAMPLE_NO_USER_PRESENCE_TRANSITION;
+            // Added by MP: 6F05 is "no finger before the timeout", i.e. no user activity (0x0D);
+            // NO_USER_PRESENCE_TRANSITION means the finger was not lifted between samples.
+            case (short) 0x6F05: return FIDOConstants.BIO_SAMPLE_NO_USER_ACTIVITY;
             case (short) 0x6F07: return FIDOConstants.BIO_SAMPLE_POOR_QUALITY;
             default:             return FIDOConstants.BIO_SAMPLE_POOR_QUALITY;
         }
@@ -1034,15 +1165,38 @@ final class BioManager {
         return false;
     }
 
-    /** @return true if too many fingerprint attempts failed this power cycle */
+    /**
+     * Consumes the one-shot "a finger touched the sensor" flag (user presence without verification).
+     *
+     * @return true if presence was proven for the re-dispatched command; the flag is cleared
+     */
+    boolean consumeUpVerified() {
+        if (bioUpVerified) {
+            bioUpVerified = false;
+            return true;
+        }
+        return false;
+    }
+
+    /** @return true if too many fingerprint attempts failed since the last match or correct PIN */
     boolean isUvBlocked() {
-        return bioUvFailCount[0] >= BIO_UV_MAX_RETRIES;
+        return bioUvFails >= BIO_UV_MAX_RETRIES;
     }
 
     /** @return remaining built-in UV attempts before UV is blocked (CTAP2.1 getUVRetries) */
     short getUvRetriesRemaining() {
-        final short remaining = (short)(BIO_UV_MAX_RETRIES - bioUvFailCount[0]);
+        final short remaining = (short)(BIO_UV_MAX_RETRIES - bioUvFails);
         return remaining < 0 ? 0 : remaining;
+    }
+
+    /**
+     * Added by MP: uvRetries back to the maximum. Called on a fingerprint match and on a correct PIN
+     * (CTAP 2.1 §6.5.5.7: a successful PIN verification also unblocks built-in UV).
+     */
+    void resetUvRetries() {
+        if (bioUvFails != 0) { // spare an EEPROM write on the common path
+            bioUvFails = 0;
+        }
     }
 
     /**
@@ -1058,6 +1212,29 @@ final class BioManager {
         if (isUvBlocked()) {
             applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_UV_BLOCKED);
         }
+        bioUvVerified = false;
+        bioUpVerified = false;
+        bioPresenceOnly = false;
+        bioUvPendingCmd = pendingCmd;
+        bioUvPendingLc = lc;
+        startBioUvVerification(apdu);
+        // SW_BIO_SENSOR_CONTROL thrown - never reached
+    }
+
+    /**
+     * Added by MP: like {@link #startUvFor} for a request that needs only user presence. Any captured
+     * finger satisfies it (bioUpVerified), a matching one still sets bioUvVerified. Works with nothing
+     * enrolled (the page-10 search simply finds nothing) and is not refused when UV is blocked.
+     * Does not return normally.
+     *
+     * @param apdu       Request/response object
+     * @param pendingCmd CTAP command byte to re-dispatch once a finger touched the sensor
+     * @param lc         Length of the pending request, so it can be replayed from bufferMem
+     */
+    void startPresenceFor(APDU apdu, byte pendingCmd, short lc) {
+        bioUvVerified = false;
+        bioUpVerified = false;
+        bioPresenceOnly = true;
         bioUvPendingCmd = pendingCmd;
         bioUvPendingLc = lc;
         startBioUvVerification(apdu);
@@ -1081,13 +1258,19 @@ final class BioManager {
      * most importantly bioUvVerified could survive as true and let the next makeCredential/getAssertion
      * skip the fingerprint entirely. A tear is always followed by a power-up + SELECT, so clearing here
      * closes that window. Safe for in-progress work: the 0x91F0 sensor loop never re-SELECTs mid-flow.
+     *
+     * Added by MP: bioEnrollActive is deliberately NOT cleared. An enrollment spans several CTAP commands
+     * (enrollBegin, enrollCaptureNextSample...) and the firmware re-SELECTs FIDO2 after another applet was
+     * used in between, which ended the session and made captureNext fail. Keeping it is harmless: every
+     * captureNext still needs a pinUvAuthToken with the be permission, and that token is per power cycle.
      */
     void resetTransientState() {
         bioUvVerified = false;
+        bioUpVerified = false;      // Added by MP
+        bioPresenceOnly = false;    // Added by MP
         bioUvPendingCmd = 0;
         bioUvPendingLc = 0;
         bioEnrollPhase = BIO_PHASE_IDLE;
-        bioEnrollActive = false;
         // Added by MP: a reset whose sensor delete never came back (unplug, UART busy, host cancel) left
         // this set, and the next removeEnrollment then re-entered authenticatorReset and erased every
         // credential and the PIN.
@@ -1132,5 +1315,6 @@ final class BioManager {
         // was factory reset and made a new one).
         Util.arrayFillNonAtomic(bioKey, (short) 0, BIO_KEY_LEN, (byte) 0);
         bioPaired = false;
+        bioUvFails = 0; // Added by MP: uvRetries back to the maximum, like the PIN retries
     }
 }

@@ -853,14 +853,36 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
         }
 
         if (!pinAuthSuccess) {
-            // Try biometric UV when fingerprints are enrolled (regardless of alwaysUv/pinSet)
-            if (bioManager.isEnrolled() && !bioManager.isUvVerified()) {
-                // Added by MP: startUvFor enforces the UV retry limit on this ad-hoc path too, then throws
-                // SW_BIO_SENSOR_CONTROL so the MCU reads the finger and this command is re-dispatched.
-                bioManager.startUvFor(apdu, FIDOConstants.CMD_MAKE_CREDENTIAL, lc);
-                // never reached
+            // Added by MP: both one-shot fingerprint flags are consumed up front, so neither can outlive
+            // this request whatever path is taken below.
+            final boolean bioUvDone = bioManager.consumeUvVerified();
+            final boolean bioUpDone = bioManager.consumeUpVerified();
+            final boolean uvOption = transientStorage.hasUVOption();
+            if (uvOption && !bioManager.isEnrolled()) {
+                // Added by MP: CTAP 2.1 §6.1.2 step 5 - uv requested but built-in UV is not configured
+                // (no finger enrolled, getInfo says uv=false): INVALID_OPTION, not a silent UV=0.
+                sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_INVALID_OPTION);
             }
-            if (bioManager.consumeUvVerified()) {
+            // PIN/UV needed by policy (alwaysUv, or an RK when a PIN is set and low-security RKs are off)
+            final boolean pinOrUvNeeded = alwaysUv
+                    || (pinSet && transientStorage.hasRKOption() && !USE_LOW_SECURITY_FOR_SOME_RKS);
+
+            if (!bioUvDone) {
+                if (uvOption || (pinOrUvNeeded && bioManager.isEnrolled())) {
+                    // UV required: a MATCHING finger (retry limit enforced, mismatches counted).
+                    // Added by MP: startUvFor enforces the UV retry limit on this ad-hoc path too, then throws
+                    // SW_BIO_SENSOR_CONTROL so the MCU reads the finger and this command is re-dispatched.
+                    bioManager.startUvFor(apdu, FIDOConstants.CMD_MAKE_CREDENTIAL, lc);
+                    // never reached
+                } else if (!pinOrUvNeeded && !bioUpDone) {
+                    // Added by MP: user presence only (makeCredential always requires up). Any captured
+                    // finger will do, enrolled or not; a matching one still gives UV. Previously, with no
+                    // finger enrolled, UP=1 was reported without anybody touching the device.
+                    bioManager.startPresenceFor(apdu, FIDOConstants.CMD_MAKE_CREDENTIAL, lc);
+                    // never reached
+                }
+            }
+            if (bioUvDone) {
                 // Biometric UV succeeded — treat as valid UV
                 pinAuthSuccess = true;
                 // Added by MP: biometric UV is a per-request gesture, not an rpId-scoped PIN/UV token.
@@ -870,7 +892,7 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
                 // different site) makes a bare makeCredential — such as default `pamu2fcfg` — fail with
                 // CTAP2_ERR_PIN_AUTH_INVALID even though the fingerprint matched.
                 permissionsRpId[0] = 0x00;
-            } else if (alwaysUv || (pinSet && transientStorage.hasRKOption() && !USE_LOW_SECURITY_FOR_SOME_RKS)) {
+            } else if (pinOrUvNeeded) {
                 if (pinSet) {
                     sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_PIN_REQUIRED);
                 } else {
@@ -2183,12 +2205,32 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
                 // must not prompt for presence/verification. Triggering fingerprint there caused an
                 // extra sensor round-trip that desynced the bio state machine and made the following
                 // real (token-bearing) getAssertion fail with 0x7F.
-                if (bioManager.isEnrolled() && !bioManager.isUvVerified() && transientStorage.hasUPOption()) {
-                    // Added by MP: startUvFor enforces the UV retry limit (see makeCredential).
-                    bioManager.startUvFor(apdu, FIDOConstants.CMD_GET_ASSERTION, lc);
-                    // never reached
+                // Added by MP: both one-shot fingerprint flags are consumed up front (see makeCredential).
+                final boolean bioUvDone = bioManager.consumeUvVerified();
+                final boolean bioUpDone = bioManager.consumeUpVerified();
+                final boolean uvOption = transientStorage.hasUVOption();
+                if (uvOption && !bioManager.isEnrolled()) {
+                    // Added by MP: CTAP 2.1 §6.2.2 - uv requested but built-in UV is not configured
+                    sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_INVALID_OPTION);
                 }
-                if (bioManager.consumeUvVerified()) {
+                if (!bioUvDone && transientStorage.hasUPOption()) {
+                    if (uvOption || alwaysUv) {
+                        // UV required: a MATCHING finger. With alwaysUv and nothing enrolled there is no
+                        // built-in UV, so fall through to PIN_REQUIRED below without a prompt.
+                        if (bioManager.isEnrolled()) {
+                            // Added by MP: startUvFor enforces the UV retry limit (see makeCredential).
+                            bioManager.startUvFor(apdu, FIDOConstants.CMD_GET_ASSERTION, lc);
+                            // never reached
+                        }
+                    } else if (!bioUpDone) {
+                        // Added by MP: user presence only - any captured finger, enrolled or not; a matching
+                        // one still gives UV, a blocked UV counter does not stop it. Previously, with no
+                        // finger enrolled, UP=1 was reported without anybody touching the device.
+                        bioManager.startPresenceFor(apdu, FIDOConstants.CMD_GET_ASSERTION, lc);
+                        // never reached
+                    }
+                }
+                if (bioUvDone) {
                     // Biometric UV succeeded — set UV flag
                     stateKeepingBuffer[(short)(stateKeepingIdx + 1)] |= 0x01;
                 } else if (alwaysUv) {
@@ -4179,6 +4221,13 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
             throwException(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
         }
 
+        // Added by MP: P1=03 (enforce-user-presence-and-sign) and P1=08 are refused with 6985 ("test of user
+        // presence required"). The code below used to sign with UP=1 without any presence check; this
+        // applet has no way to test presence inside one U2F APDU (the fingerprint touch needs the 0x91F0
+        // round trips, which only the CTAP2 commands implement). The firmware advertises NMSG so CTAPHID
+        // clients use CTAP2 instead. The signing code is kept below for reference.
+        throwException(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
+
         loadScratchIntoAttester(scratchCredBuffer, (short)(scratchCredOffset + RP_HASH_LEN));
 
         final byte flag_byte = 0x01; // User always present
@@ -4236,6 +4285,11 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
         if (lc != (short)(CLIENT_DATA_HASH_LEN + RP_HASH_LEN)) {
             throwException(ISO7816.SW_WRONG_LENGTH);
         }
+
+        // Added by MP: U2F REGISTER claims user presence, which cannot be tested inside one U2F APDU here
+        // (see u2FAuthenticate). Answer 6985 "test of user presence required" instead of registering
+        // without a touch. The registration code is kept below for reference.
+        throwException(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
         final byte[] reqBuffer = fullyReadReq(apdu, lc, amtRead, true);
 
         // TODO: handle very long certificates
@@ -4747,8 +4801,17 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
      *
      * @param apdu Request/response object
      */
-    private void authenticatorSelection(APDU apdu) {
-        // Presence not really implemented - user always considered present
+    void authenticatorSelection(APDU apdu) {
+        // Added by MP: authenticatorSelection exists to wait for a touch (CTAP 2.1 §6.9). It used to answer
+        // OK at once. Now any captured finger (enrolled or not) is required, through the same MACed
+        // VERIFY_RANGE presence path as makeCredential/getAssertion; this method is re-dispatched by
+        // BioManager once the finger has touched. No touch before the timeout: USER_ACTION_TIMEOUT.
+        final boolean bioUvDone = bioManager.consumeUvVerified();
+        final boolean bioUpDone = bioManager.consumeUpVerified();
+        if (!bioUvDone && !bioUpDone) {
+            bioManager.startPresenceFor(apdu, FIDOConstants.CMD_AUTHENTICATOR_SELECTION, (short) 0);
+            // never reached
+        }
         final byte[] buffer = apdu.getBuffer();
 
         buffer[0] = FIDOConstants.CTAP2_OK;
@@ -5915,11 +5978,11 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
      *
      * Since the fingerprint capture is a multi-round-trip sensor exchange, this runs in two phases,
      * reusing the existing bio-UV pending/re-dispatch machinery:
-     *   Phase 1 (bioManager.isUvVerified() == false): validate preconditions and start fingerprint verification.
+     *   Phase 1 (no verified finger yet): validate the whole request, then start fingerprint verification.
      *            The key agreement is deliberately NOT consumed here, because consumeKeyAgreement()
      *            mangles the request buffer; leaving it intact lets bufferMem survive the sensor
      *            round-trips so the command can be re-dispatched.
-     *   Phase 2 (bioManager.isUvVerified() == true): fingerprint matched — derive the shared secret, apply the
+     *   Phase 2 (bioManager.consumeUvVerified() == true): fingerprint matched — derive the shared secret, apply the
      *            requested permissions/rpId, and return the encrypted pinUvAuthToken.
      *
      * @param apdu        Request/response object
@@ -5932,25 +5995,29 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
     private void handleClientPinGetTokenUsingUv(APDU apdu, byte[] buffer, short readIdx, short lc,
                                                 byte pinProtocol, short numOptions) {
         if (!bioManager.isEnrolled()) {
-            // Built-in UV is not configured — platform should have used the PIN instead
-            sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_OPERATION_DENIED);
+            // Built-in UV is not configured — platform should have used the PIN instead.
+            // Added by MP: CTAP 2.1 §6.5.5.7.3 step 2 - NOT_ALLOWED (was OPERATION_DENIED).
+            sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_NOT_ALLOWED);
         }
 
-        if (!bioManager.isUvVerified()) {
-            // Phase 1: kick off fingerprint verification (leaves the request buffer untouched).
-            // startUvFor also rejects the request with UV_BLOCKED if the retry limit is exhausted.
-            bioManager.startUvFor(apdu, FIDOConstants.CMD_CLIENT_PIN, lc);
-            // never reached
-            return;
-        }
-
-        // Phase 2: fingerprint already matched (re-dispatched from the sensor state machine)
-        bioManager.consumeUvVerified(); // consume the one-shot verification flag
-
-        if (buffer[readIdx++] != 0x03) { // map key: keyAgreement
+        // Added by MP: validate keyAgreement, permissions and rpId BEFORE the fingerprint prompt, so a
+        // malformed request fails at once instead of after a touch. Everything here only reads the buffer;
+        // consumeKeyAgreement (which mangles the key-agreement entity) runs in phase 2 only, so bufferMem
+        // stays intact for the re-dispatch.
+        if (readIdx >= lc || buffer[readIdx++] != 0x03) { // map key: keyAgreement
             sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_MISSING_PARAMETER);
         }
-        readIdx = consumeKeyAgreement(apdu, buffer, readIdx, pinProtocol, lc);
+        final short keyAgreementIdx = readIdx;
+        if (buffer[readIdx] != (byte) 0xA5) { // map, with five entries (as consumeKeyAgreement checks)
+            sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_MISSING_PARAMETER);
+        }
+        if ((short)(readIdx + 1 + CannedCBOR.PUBLIC_KEY_DH_ALG_PREAMBLE.length) > lc
+                || Util.arrayCompare(buffer, (short)(readIdx + 1),
+                    CannedCBOR.PUBLIC_KEY_DH_ALG_PREAMBLE, (short) 0,
+                    (short) CannedCBOR.PUBLIC_KEY_DH_ALG_PREAMBLE.length) != 0) {
+            sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_UNSUPPORTED_ALGORITHM);
+        }
+        readIdx = consumeAnyEntity(apdu, buffer, readIdx, lc);
 
         // permissions (map key 0x09) — required for the ...WithPermissions variant
         if (readIdx >= lc || buffer[readIdx++] != 0x09) {
@@ -5970,13 +6037,15 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
             // FIDO spec disallows an empty permissions bitfield
             sendErrorByte(apdu, FIDOConstants.CTAP1_ERR_INVALID_PARAMETER);
         }
+        if ((permissions & FIDOConstants.PERM_BIO_ENROLLMENT) != 0) {
+            // Added by MP: getInfo does not advertise uvBioEnroll, so a UV token may not carry be
+            // (CTAP 2.1 §6.5.5.7.3); bioEnrollment needs a PIN-derived token.
+            sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_UNAUTHORIZED_PERMISSION);
+        }
 
         // optional rpId (map key 0x0A)
         short permRpIdLen = -1;
-        final short permRpIdHandle = bufferManager.allocate(apdu, RP_HASH_LEN, BufferManager.ANYWHERE);
-        final short permRpIdOffset = bufferManager.getOffsetForHandle(permRpIdHandle);
-        final byte[] permRpIdBuffer = bufferManager.getBufferForHandle(apdu, permRpIdHandle);
-
+        short permRpIdIdx = -1;
         if (readIdx < lc && buffer[readIdx] == 0x0A) {
             readIdx++;
             if (buffer[readIdx] >= 0x60 && buffer[readIdx] <= 0x77) {
@@ -5995,7 +6064,7 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
             if ((short)(readIdx + permRpIdLen) > lc) {
                 sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_INVALID_CBOR);
             }
-            sha256.doFinal(buffer, readIdx, permRpIdLen, permRpIdBuffer, permRpIdOffset);
+            permRpIdIdx = readIdx;
             readIdx += permRpIdLen;
         }
 
@@ -6004,6 +6073,25 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
                 && ((permissions & FIDOConstants.PERM_MAKE_CREDENTIAL) != 0
                  || (permissions & FIDOConstants.PERM_GET_ASSERTION) != 0)) {
             sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_MISSING_PARAMETER);
+        }
+
+        if (!bioManager.consumeUvVerified()) {
+            // Phase 1: kick off fingerprint verification (leaves the request buffer untouched).
+            // startUvFor also rejects the request with UV_BLOCKED if the retry limit is exhausted.
+            bioManager.startUvFor(apdu, FIDOConstants.CMD_CLIENT_PIN, lc);
+            // never reached
+            return;
+        }
+
+        // Phase 2: fingerprint already matched (re-dispatched from the sensor state machine); the one-shot
+        // verification flag was consumed just above.
+        consumeKeyAgreement(apdu, buffer, keyAgreementIdx, pinProtocol, lc);
+
+        final short permRpIdHandle = bufferManager.allocate(apdu, RP_HASH_LEN, BufferManager.ANYWHERE);
+        final short permRpIdOffset = bufferManager.getOffsetForHandle(permRpIdHandle);
+        final byte[] permRpIdBuffer = bufferManager.getBufferForHandle(apdu, permRpIdHandle);
+        if (permRpIdLen != -1) {
+            sha256.doFinal(buffer, permRpIdIdx, permRpIdLen, permRpIdBuffer, permRpIdOffset);
         }
 
         // Apply the RP ID binding to the token
@@ -6033,7 +6121,7 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
     /**
      * Added by MP: Handles clientPIN subCommand 0x07 (getUVRetries).
      * Reports how many built-in UV (fingerprint) attempts remain before UV is blocked
-     * until the next power cycle.
+     * (persistent; restored by a matching finger or a correct PIN).
      *
      * @param apdu Request/response object
      */
@@ -6417,6 +6505,9 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
                 keyBuf, validationOff, (short) 32) == 0) {
             // Good PIN!
             pinRetryCounter.reset(pinRetryIndex);
+            // Added by MP: a correct PIN also restores built-in UV attempts (CTAP 2.1 §6.5.5.7), so a
+            // user locked out of the fingerprint unblocks it by entering the PIN.
+            bioManager.resetUvRetries();
             transientStorage.setPinProtocolInUse(pinProtocol, pinPermissions);
             highSecurityWrappingKey.setKey(keyBuf, keyOff);
             transientStorage.clearPinTriesSinceReset();
