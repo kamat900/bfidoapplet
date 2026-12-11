@@ -1820,6 +1820,12 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
         if (credProtectLevel == 3 && (pinProtocolInUse == 1 || pinProtocolInUse == 2)) {
             lowSecurity = false;
         }
+        // Added by MP: a pinUvAuthToken obtained with the fingerprint (clientPIN 0x06) carries a protocol
+        // but never loads the PIN-derived high-security key, and Cipher.init on it threw (6F00). Only
+        // upgrade when that key is actually there.
+        if (!lowSecurity && !highSecurityWrappingKey.isInitialized() && LOW_SECURITY_MAXIMUM_COMPLIANCE) {
+            lowSecurity = true;
+        }
         AESKey key = lowSecurity ? lowSecurityWrappingKey : highSecurityWrappingKey;
 
         if (!lowSecurity && pinSet && transientStorage.getPinProtocolInUse() == 0) {
@@ -4767,6 +4773,16 @@ public final class FIDO2Applet extends Applet implements ExtendedLength {
         if (!pinSet) {
             // All credential management commands require and validate a PIN
             sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_PIN_REQUIRED);
+        }
+
+        // Added by MP: under a fingerprint-only token the PIN-derived key is not loaded, so a resident key
+        // encrypted under it cannot be opened (Cipher.init threw, 6F00). Ask for the PIN instead.
+        if (!highSecurityWrappingKey.isInitialized()) {
+            for (short i = 0; i < numResidentCredentials; i++) {
+                if (residentKeys[i].getHighSecEncrypted()) {
+                    sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_PIN_REQUIRED);
+                }
+            }
         }
 
         if (lc == 0) {

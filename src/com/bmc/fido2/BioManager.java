@@ -196,6 +196,28 @@ final class BioManager {
      * must equal the MAC that follows result5, matched must be 1 and the page must be this applet's.
      * Consumes the nonce whatever the outcome.
      */
+    /** verifyRangeResult(): the finger matched; the pending command may run. */
+    private static final byte UV_RESULT_MATCH = 0;
+    /** No match, or a result that does not authenticate: counts as a failed attempt. */
+    private static final byte UV_RESULT_NO_MATCH = 1;
+    /** Authenticated "nothing to judge": timeout, no finger, poor image, sensor error, host cancel.
+     *  Not counted (CTAP 2.1 §6.5.5.7 decrements uvRetries on a real mismatch only). */
+    private static final byte UV_RESULT_NO_SAMPLE = 2;
+
+    private byte verifyRangeResult(APDU apdu, short sensorSW, short dataLen) {
+        if (!verifyRangeResultOk(apdu, sensorSW, dataLen)) {
+            return UV_RESULT_NO_MATCH;
+        }
+        if (sensorSW == (short) 0x9000) {
+            return UV_RESULT_MATCH;
+        }
+        return UV_RESULT_NO_SAMPLE;
+    }
+
+    /**
+     * MAC check of a VERIFY_RANGE result. True when the MAC checks and either the finger matched this
+     * applet's page (SW 9000) or the sensor reported no usable sample (SW 6F01/6F02/6F03/6F05, matched=0).
+     */
     private boolean verifyRangeResultOk(APDU apdu, short sensorSW, short dataLen) {
         final boolean armed = bioUvFailCount[1] != 0;
         bioUvFailCount[1] = 0;
@@ -235,10 +257,16 @@ final class BioManager {
         applet.bufferManager.release(apdu, handle, scratchAmt);
         Util.arrayFillNonAtomic(bioNonce, (short) 0, BIO_NONCE_LEN, (byte) 0);
 
-        return diff == 0
-                && sensorSW == (short) 0x9000
-                && apduBytes[cdata] == 0x01
-                && Util.getShort(apduBytes, (short) (cdata + 1)) == bioEnrollPageId;
+        if (diff != 0) {
+            return false;
+        }
+        if (sensorSW == (short) 0x9000) {
+            return apduBytes[cdata] == 0x01
+                    && Util.getShort(apduBytes, (short) (cdata + 1)) == bioEnrollPageId;
+        }
+        return apduBytes[cdata] == 0x00
+                && (sensorSW == (short) 0x6F01 || sensorSW == (short) 0x6F02
+                    || sensorSW == (short) 0x6F03 || sensorSW == (short) 0x6F05);
     }
 
 
@@ -688,10 +716,17 @@ final class BioManager {
                 sendVerifyRange(apdu);
                 break;
 
-            case BIO_PHASE_UV_VERIFY:
+            case BIO_PHASE_UV_VERIFY: {
                 // MACed VERIFY_RANGE result: trusted only if the HMAC under K_bio checks
                 bioEnrollPhase = BIO_PHASE_IDLE;
-                if (verifyRangeResultOk(apdu, sensorSW, dataLen)) {
+                final byte uvResult = verifyRangeResult(apdu, sensorSW, dataLen);
+                if (uvResult == UV_RESULT_NO_SAMPLE) {
+                    // Timeout / no finger / cancel: not a failed match, so no retry is spent.
+                    bioUvPendingCmd = 0;
+                    applet.sendErrorByte(apdu, FIDOConstants.CTAP2_ERR_USER_ACTION_TIMEOUT);
+                    return;
+                }
+                if (uvResult == UV_RESULT_MATCH) {
                     // Fingerprint matched — UV verified!
                     bioUvVerified = true;
                     bioUvFailCount[0] = 0; // Added by MP: reset UV retry counter on success
@@ -739,6 +774,7 @@ final class BioManager {
                     }
                 }
                 return;
+            }
 
             default:
                 // Unknown phase
@@ -938,6 +974,8 @@ final class BioManager {
             return;
         }
 
+        // Added by MP: this is a plain removal, never the tail of an authenticatorReset.
+        resetPendingAfterBioDelete = false;
         bioEnrollPhase = BIO_PHASE_DELETE;
 
         byte[] apduBuf = apdu.getBuffer();
@@ -1050,6 +1088,10 @@ final class BioManager {
         bioUvPendingLc = 0;
         bioEnrollPhase = BIO_PHASE_IDLE;
         bioEnrollActive = false;
+        // Added by MP: a reset whose sensor delete never came back (unplug, UART busy, host cancel) left
+        // this set, and the next removeEnrollment then re-entered authenticatorReset and erased every
+        // credential and the PIN.
+        resetPendingAfterBioDelete = false;
     }
 
     /**
